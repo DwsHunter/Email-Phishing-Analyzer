@@ -3,7 +3,7 @@
 A Python CLI tool for analyzing suspicious `.eml` files and producing structured phishing reports — covering authentication checks, header anomalies, IP reputation, URL scanning, attachment hashing, keyword detection, and a weighted risk score.
 
 ![Python](https://img.shields.io/badge/Python-3.8+-blue?style=flat-square&logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/Version-3.0.0-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/Version-3.1.0-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)
 
 ---
@@ -30,13 +30,13 @@ Detects Reply-To / From domain mismatches, missing Message-ID headers, and displ
 Queries AbuseIPDB for abuse confidence score, country, ISP, total report count, last reported date, and Tor exit node status.
 
 **URL Extraction & Scanning**
-Extracts all URLs from the email body with clean punctuation stripping, then submits each to the VirusTotal API v3 for a full malicious / suspicious / harmless breakdown. Pre-built VT links are shown even in offline mode.
+Extracts URLs from the text **and from the HTML links (`href`)** — phishing mails usually hide the real target behind link text — and looks each one up on the VirusTotal API v3 for a malicious / suspicious / harmless breakdown (at most 10 by default, `--max-urls`; it stops cleanly at the free-tier rate limit). URLs VirusTotal has never seen are **not** submitted unless you pass `--vt-submit`: a submission is shared with the VirusTotal community and phishing links often contain the recipient's address or a token. Pre-built VT links are shown even in offline mode.
 
 **Attachment Analysis**
-Lists every attachment with filename, content type, size in bytes, and MD5 hash. Flags high-risk extensions (`.exe`, `.bat`, `.ps1`, `.vbs`, `.js`, `.scr`, `.hta`, etc.) and provides a direct VirusTotal MD5 search link for each.
+Lists every attachment with filename, content type, size in bytes, MD5 and SHA-256. Flags high-risk types (`.exe`, `.bat`, `.ps1`, `.vbs`, `.js`, `.scr`, `.hta`, `.lnk`, `.iso`, `.one`, `.html`, macro-enabled Office files, etc.) and disguised double extensions (`invoice.pdf.exe`), counts them in the risk score, and gives a VirusTotal link for each hash.
 
 **Keyword Detection**
-Scans the email body across 8 categories:
+Scans the subject and body across 8 categories:
 
 | Category | Examples |
 |:---|:---|
@@ -73,13 +73,14 @@ Produces a 0–100 score with a visual progress bar, a per-factor breakdown, and
 | IP abuse confidence 25–75% | +10 |
 | Tor exit node | +10 |
 | Malicious URL confirmed by VirusTotal | +20 per URL |
+| High-risk or double-extension attachment | +20 each (max +40) |
 | Keyword hits | +2 to +15 per category |
 
 ---
 
 ## Requirements
 
-Python 3.8 or higher and one dependency:
+Python 3.8 or higher and one optional dependency (needed only for the API lookups):
 
 ```bash
 pip install requests
@@ -92,8 +93,8 @@ The tool works fully offline without any API keys — VirusTotal and AbuseIPDB c
 ## Installation
 
 ```bash
-git clone https://github.com/DwsHunter/email-phishing-analyzer.git
-cd email-phishing-analyzer
+git clone https://github.com/DwsHunter/Email-Phishing-Analyzer.git
+cd Email-Phishing-Analyzer
 pip install -r requirements.txt
 ```
 
@@ -123,14 +124,14 @@ export ABUSEIPDB_API_KEY="your_key"
 
 ## First Run
 
-On first launch the tool runs a startup check automatically:
+On the first launch from an interactive terminal the tool runs a startup check (piped or scripted runs, e.g. `-o json` into a SIEM, never stop at a prompt):
 
 ```
   STARTUP CHECK
   Checking your environment before running…
 
   ✓ Python version        Python 3.11
-  ✓ Required packages     requests, email, configparser
+  ✓ Required packages     requests 2.32.5
   ✓ Internet              reachable
   ✓ Write permission      C:\Users\You — OK
   ⚠ Config file           not found (API keys not configured)
@@ -142,7 +143,7 @@ On first launch the tool runs a startup check automatically:
   Set up API keys now? (Y/n):
 ```
 
-It checks Python version, required packages (and offers to install them), internet connectivity, write permissions, config file, and API keys — and walks you through fixing anything that's missing. After the first run it skips this check automatically.
+It checks the Python version, the optional `requests` package, that VirusTotal / AbuseIPDB are reachable, write permissions, the config file and the API keys, and walks you through adding keys. After the first run it skips this check automatically (`--health` runs it again).
 
 ---
 
@@ -196,6 +197,11 @@ python3 analyzer.py --health
 | `--test-api` | Test API connectivity and key validity |
 | `--health` | Re-run environment check |
 | `--quiet` | Suppress banner and tips |
+| `--vt-submit` | Submit URLs VirusTotal has not seen yet (shared publicly) |
+| `--max-urls N` | Look up at most N URLs on VirusTotal (default 10) |
+| `--version` | Print the version and exit |
+
+`-o txt` writes the same report you see in the terminal (without colors); `-o json` writes the structured report. Reports are saved next to the `.eml` file. Set `NO_COLOR=1` to disable colors.
 
 ---
 
@@ -266,7 +272,7 @@ Use `--offline` for fast first-pass triage before submitting anything to externa
 
 Use `-o json` to feed results into a SIEM, script, or case management system.
 
-MD5 hashes in the attachment section are ready to search directly on VirusTotal — the tool prints the link.
+Attachment SHA-256 hashes come with a ready VirusTotal link.
 
 SPF fail + DKIM none + DMARC fail + Reply-To mismatch in the same email is a near-certain phishing signal.
 
@@ -277,9 +283,10 @@ Use `--test-api` after setup to confirm your keys work before running a real inv
 ## Project Structure
 
 ```
-email-phishing-analyzer/
+Email-Phishing-Analyzer/
 ├── analyzer.py        # Full tool — single file, no extra modules
-├── requirements.txt   # requests only
+├── requirements.txt   # requests only (optional: offline analysis needs nothing)
+├── tests/             # offline tests + sample .eml files (python -m pytest)
 ├── LICENSE
 └── README.md
 ```

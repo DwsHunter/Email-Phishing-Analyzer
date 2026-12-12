@@ -1,0 +1,37 @@
+Received: from mail.attacker.example (unknown [45.133.1.25])
+	by mx.victim.example with ESMTP id abc123; Mon, 2 Mar 2026 10:00:00 +0000
+Received: from localhost (localhost [127.0.0.1]) by mail.attacker.example; Mon, 2 Mar 2026 09:59:59 +0000
+Authentication-Results: mx.victim.example; spf=softfail smtp.mailfrom=bounce@paypa1-alert.example; dkim=none; dmarc=fail header.from=paypa1-alert.example
+From: "PayPal Security Team" <paypal@paypa1-alert.example>
+Reply-To: collect@harvester.example
+To: victim@victim.example
+Subject: URGENT: Your account has been suspended
+Date: Mon, 2 Mar 2026 10:00:00 +0000
+X-Originating-IP: [45.133.1.25]
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="b1"
+
+--b1
+Content-Type: multipart/alternative; boundary="b2"
+
+--b2
+Content-Type: text/plain; charset=utf-8
+
+Dear customer, verify your password immediately or face legal action.
+Visit our help page.
+
+--b2
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>Dear customer, <a href="https://login.paypa1-alert.example/verify?id=1&amp;u=victim">click here</a> to verify your password.</p></body></html>
+
+--b2--
+
+--b1
+Content-Type: application/octet-stream; name="invoice.pdf.exe"
+Content-Disposition: attachment; filename="invoice.pdf.exe"
+Content-Transfer-Encoding: base64
+
+TVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAA=
+
+--b1--

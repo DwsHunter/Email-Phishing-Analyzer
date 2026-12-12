@@ -1,0 +1,7 @@
+Received-SPF: Fail (protection.example: domain of evil.example does not designate 198.51.100.7 as permitted sender)
+From: Billing <billing@evil.example>
+Subject: Invoice
+Message-ID: <x@evil.example>
+Content-Type: text/html; charset=utf-8
+
+<p>Pay &amp; confirm at <a href="http://evil.example/pay">our portal</a></p><script>var x="http://ignored.example";</script>

@@ -1,20 +1,43 @@
 """
-Email Phishing Analyzer v2.0
+Email Phishing Analyzer v3.1
 Author  : DwsHunter
+
+Analyzes a suspicious .eml file: SPF/DKIM/DMARC, header anomalies, sender IP reputation (AbuseIPDB),
+URL reputation (VirusTotal), attachment hashes, phishing keywords, and a weighted 0-100 risk score.
 """
 
-import os, re, sys, json, base64, hashlib, argparse, configparser, textwrap, shutil, time
-import requests
+import os, re, sys, json, base64, hashlib, argparse, configparser, textwrap, shutil, ipaddress, html, io, contextlib
 from pathlib import Path
 from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
+from email.utils import parseaddr
+
+try:
+    import requests
+except ImportError:  # offline analysis still works; API features report the missing package
+    requests = None
+
+VERSION = "3.1.0"
+
+# Windows consoles default to a legacy code page: never crash on the report's symbols.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 # ──────────────────────────────────────────────────────────────
 #  TERMINAL COLORS  (pure ANSI — no third-party libs needed)
 # ──────────────────────────────────────────────────────────────
 def _supports_color():
-    return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+    if os.getenv("NO_COLOR") is not None:
+        return False
+    if not (hasattr(sys.stdout, "isatty") and sys.stdout.isatty()):
+        return False
+    if os.name == "nt":
+        os.system("")  # enables ANSI escape processing in Windows 10+ consoles
+    return True
 
 USE_COLOR = _supports_color()
 
@@ -32,7 +55,7 @@ class C:
     GRAY    = "\033[90m"  if USE_COLOR else ""
 
 def col(text, *codes):
-    return "".join(codes) + str(text) + C.RESET if USE_COLOR else str(text)
+    return "".join(codes) + str(text) + C.RESET if USE_COLOR and codes else str(text)
 
 def status_color(val):
     v = str(val).lower()
@@ -97,10 +120,14 @@ def save_config(vt_key, abuse_key):
         "virustotal":  vt_key.strip(),
         "abuseipdb":   abuse_key.strip(),
     }
-    CONFIG_PATH.write_text(cfg.write if False else "")
-    with open(CONFIG_PATH, "w") as f:
+    # Create the file 0600 before any key is written (no window where it is world-readable).
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
         cfg.write(f)
-    CONFIG_PATH.chmod(0o600)
+    try:
+        CONFIG_PATH.chmod(0o600)
+    except OSError:
+        pass
 
 def get_api_keys():
     """Priority: env var > config file > empty"""
@@ -126,19 +153,17 @@ def check_python_version():
         return False, f"Python {major}.{minor} detected — 3.8 or higher required"
     return True, f"Python {major}.{minor}"
 
-def check_package(name):
-    try:
-        __import__(name)
-        return True
-    except ImportError:
-        return False
-
 def check_internet():
-    try:
-        requests.get("https://www.google.com", timeout=5)
-        return True
-    except Exception:
+    """Reachability of the two APIs the tool actually uses (no third-party pings)."""
+    if requests is None:
         return False
+    for url in ("https://www.virustotal.com", "https://api.abuseipdb.com"):
+        try:
+            requests.head(url, timeout=5)
+            return True
+        except requests.RequestException:
+            continue
+    return False
 
 def check_write_permission():
     try:
@@ -153,10 +178,10 @@ def run_health_check(vt_key, abuse_key, force=False):
     """
     Runs a full environment check on first launch (or when forced).
     Guides the user through any issues interactively.
-    Returns True if ready to proceed, False if critical issue found.
+    Returns the (possibly updated) (vt_key, abuse_key); exits only on a critical problem.
     """
     if FIRST_RUN_FLAG.exists() and not force:
-        return True
+        return vt_key, abuse_key
 
     print()
     print(divider("═", C.CYAN))
@@ -177,32 +202,13 @@ def run_health_check(vt_key, abuse_key, force=False):
         all_clear = False
 
     # ── 2. Required packages ────────────────────────────────────
-    missing = []
-    for pkg in ["requests", "email", "configparser"]:
-        if not check_package(pkg):
-            missing.append(pkg)
-
-    if not missing:
-        ok("Required packages     requests, email, configparser")
+    # Only `requests` is third-party (email/configparser are standard library). It is optional:
+    # without it the tool runs offline, so this is a warning, never an automatic pip install.
+    if requests is not None:
+        ok(f"Required packages     requests {requests.__version__}")
     else:
-        err(f"Missing packages      {', '.join(missing)}")
-        print()
-        answer = input(col(f"  Install missing packages now? (Y/n): ", C.CYAN)).strip().lower()
-        if answer not in ("n", "no"):
-            import subprocess
-            for pkg in missing:
-                step(f"Installing {pkg}…")
-                result = subprocess.run(
-                    [sys.executable, "-m", "pip", "install", pkg],
-                    capture_output=True, text=True
-                )
-                if result.returncode == 0:
-                    ok(f"Installed {pkg}")
-                else:
-                    err(f"Failed to install {pkg} — run: pip install {pkg}")
-                    all_clear = False
-        else:
-            all_clear = False
+        warn("Optional package      requests not installed — API lookups disabled")
+        tip("Install it with: pip install -r requirements.txt")
 
     # ── 3. Internet connectivity ────────────────────────────────
     print()
@@ -358,12 +364,18 @@ def run_setup_wizard():
 # ──────────────────────────────────────────────────────────────
 #  BANNER & HELP
 # ──────────────────────────────────────────────────────────────
-BANNER = f"""
-{col('  ╔══════════════════════════════════════════════════╗', C.CYAN)}
-{col('  ║', C.CYAN)}  {col('Email Phishing Analyzer', C.WHITE, C.BOLD)}  {col('v3.0', C.GRAY)}{'':>23}{col('║', C.CYAN)}
-{col('  ║', C.CYAN)}  {col('DwsHunter', C.CYAN)}  {col('·  github.com/DwsHunter', C.GRAY)}{'':>18}{col('║', C.CYAN)}
-{col('  ╚══════════════════════════════════════════════════╝', C.CYAN)}
-"""
+def _banner():
+    inner = 50  # width between the box borders
+    line1 = ("  Email Phishing Analyzer  ", "v" + VERSION)
+    line2 = ("  DwsHunter  ", "·  github.com/DwsHunter")
+    pad1 = " " * max(inner - len("".join(line1)), 0)
+    pad2 = " " * max(inner - len("".join(line2)), 0)
+    return (f"\n{col('  ╔' + '═' * inner + '╗', C.CYAN)}\n"
+            f"{col('  ║', C.CYAN)}{col(line1[0], C.WHITE, C.BOLD)}{col(line1[1], C.GRAY)}{pad1}{col('║', C.CYAN)}\n"
+            f"{col('  ║', C.CYAN)}{col(line2[0], C.CYAN)}{col(line2[1], C.GRAY)}{pad2}{col('║', C.CYAN)}\n"
+            f"{col('  ╚' + '═' * inner + '╝', C.CYAN)}\n")
+
+BANNER = _banner()
 
 USAGE_EXAMPLES = f"""
 {col('USAGE', C.CYAN, C.BOLD)}
@@ -402,8 +414,11 @@ USAGE_EXAMPLES = f"""
   {col('--interactive', C.YELLOW)}     Guided interactive mode
   {col('--quiet', C.YELLOW)}           Suppress banner and tips
   {col('--show-body', C.YELLOW)}       Print email body in report
-  {col('--test-api', C.YELLOW)}         Test both API keys and exit
-  {col('--health', C.YELLOW)}            Re-run the startup environment check
+  {col('--test-api', C.YELLOW)}        Test both API keys and exit
+  {col('--health', C.YELLOW)}          Re-run the startup environment check
+  {col('--vt-submit', C.YELLOW)}       Submit URLs VirusTotal has not seen (shared publicly!)
+  {col('--max-urls N', C.YELLOW)}      Look up at most N URLs on VirusTotal (default 10)
+  {col('--version', C.YELLOW)}         Print the version and exit
 
 {col('TIPS', C.CYAN, C.BOLD)}
   {col('·', C.MAGENTA)} Drop the .eml on the terminal to auto-fill the path
@@ -411,7 +426,7 @@ USAGE_EXAMPLES = f"""
   {col('·', C.MAGENTA)} Use {col('-o json', C.YELLOW)} to feed results into SIEM or scripts
   {col('·', C.MAGENTA)} First run? Use {col('--setup', C.YELLOW)} to save your API keys once
   {col('·', C.MAGENTA)} SPF/DKIM/DMARC all fail + Reply-To mismatch = strong phishing signal
-  {col('·', C.MAGENTA)} MD5 hashes in attachment output can be searched on VirusTotal directly
+  {col('·', C.MAGENTA)} Attachment SHA-256 hashes come with a ready VirusTotal link
 """
 
 # ──────────────────────────────────────────────────────────────
@@ -435,21 +450,32 @@ def read_email_file(file_path):
     try:
         with open(file_path, 'rb') as f:
             return BytesParser(policy=policy.default).parse(f)
-    except UnicodeDecodeError:
-        try:
-            with open(file_path, 'rb') as f:
-                return BytesParser(policy=policy.compat32).parse(f)
-        except Exception as e:
-            err(f"Encoding fallback failed: {e}"); return None
     except Exception as e:
         err(f"Error reading email: {e}"); return None
 
+def _header(msg, name):
+    """All values of a header as strings; malformed headers never abort the analysis."""
+    try:
+        values = msg.get_all(name) or []
+    except Exception:
+        values = []
+    out = []
+    for v in values:
+        try:
+            out.append(str(v))
+        except Exception:
+            out.append(repr(v))
+    return out
+
 def extract_headers(msg):
-    def safe(k): v = msg.get(k); return str(v) if v else "Not Present"
+    def safe(k):
+        v = _header(msg, k)
+        return " | ".join(v) if v else "Not Present"
     return {
         "From":                   safe("From"),
         "To":                     safe("To"),
         "Reply-To":               safe("Reply-To"),
+        "Return-Path":            safe("Return-Path"),
         "Subject":                safe("Subject"),
         "Date":                   safe("Date"),
         "Message-ID":             safe("Message-ID"),
@@ -460,99 +486,178 @@ def extract_headers(msg):
         "MIME-Version":           safe("MIME-Version"),
     }
 
-def extract_ip_from_headers(headers):
-    ip = None; domain = None
+IP_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])|\[(?:IPv6:)?([0-9a-fA-F:]{2,39})\]")
+
+def _public_ip(candidate):
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    return str(ip) if ip.is_global else None
+
+def _domain_of(address):
+    """Domain part of an e-mail address or a mailbox header ('Name <a@b.c>'), lower-case."""
+    addr = parseaddr(address or "")[1] or (address or "")
+    m = re.search(r"@([\w.\-]+)", addr)
+    return m.group(1).lower().rstrip(".") if m else None
+
+def extract_ip_from_headers(headers, received=()):
+    """Sender IP and envelope domain.
+
+    Order: Microsoft's '(sender IP is x)', X-Originating-IP ('[1.2.3.4]' or bare), then the oldest
+    Received hop that carries a public address (Received headers are prepended, so the last one is
+    the first hop). Private/reserved addresses are skipped.
+    """
+    ip = None
     auth = headers.get("Authentication-Results", "")
-    x_ip = headers.get("X-Originating-IP", "")
-    m = re.search(r"\(sender IP is ([\d\.]+)\)", auth)
-    d = re.search(r"smtp\.mailfrom=([\w.\-]+)", auth)
-    if m:   ip = m.group(1)
-    elif re.match(r"^\d{1,3}(\.\d{1,3}){3}$", x_ip.strip().strip("'\"")):  ip = x_ip.strip().strip("'\"")
-    if d:   domain = d.group(1)
+    m = re.search(r"sender IP is ([0-9a-fA-F:.]+)", auth)
+    if m:
+        ip = _public_ip(m.group(1))
+    if not ip:
+        for a, b in IP_RE.findall(headers.get("X-Originating-IP", "")):
+            ip = _public_ip(a or b)
+            if ip:
+                break
+    if not ip:
+        for hop in reversed(list(received)):
+            for a, b in IP_RE.findall(hop):
+                ip = _public_ip(a or b)
+                if ip:
+                    break
+            if ip:
+                break
+    d = re.search(r"smtp\.mailfrom=\"?([^\s;\"]+)", auth, re.IGNORECASE)
+    domain = None
+    if d:
+        value = d.group(1)
+        domain = (value.rsplit("@", 1)[1] if "@" in value else value).lower().rstrip(".")
+    elif headers.get("Return-Path", "Not Present") != "Not Present":
+        domain = _domain_of(headers["Return-Path"])
     return ip, domain
 
-def parse_authentication_results(auth):
-    if not auth or auth == "Not Present":
-        return {"SPF": "N/A", "DKIM": "N/A", "DMARC": "N/A"}
-    out = {}
-    for k, p in [("SPF",r"spf=([\w\-]+)"),("DKIM",r"dkim=([\w\-]+)"),("DMARC",r"dmarc=([\w\-]+)")]:
-        m = re.search(p, auth, re.IGNORECASE)
-        out[k] = m.group(1) if m else "N/A"
+def parse_authentication_results(auth, received_spf="Not Present"):
+    out = {"SPF": "N/A", "DKIM": "N/A", "DMARC": "N/A"}
+    if auth and auth != "Not Present":
+        for k, p in [("SPF", r"\bspf=([\w\-]+)"), ("DKIM", r"\bdkim=([\w\-]+)"), ("DMARC", r"\bdmarc=([\w\-]+)")]:
+            m = re.search(p, auth, re.IGNORECASE)
+            if m:
+                out[k] = m.group(1).lower()
+    # Many servers only add Received-SPF (no SPF in Authentication-Results).
+    if out["SPF"] == "N/A" and received_spf and received_spf != "Not Present":
+        m = re.match(r"\s*([\w\-]+)", received_spf)
+        if m:
+            out["SPF"] = m.group(1).lower()
     return out
 
+def _part_text(part):
+    try:
+        return part.get_content()
+    except Exception:
+        raw = part.get_payload(decode=True)
+        if not raw:
+            return ""
+        return raw.decode(part.get_content_charset() or "utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+
+def _is_attachment(part):
+    return part.get_content_disposition() == "attachment"
+
+def html_to_text(markup):
+    markup = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", markup)
+    markup = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>|</li>", "\n", markup)
+    return html.unescape(re.sub(r"<[^>]+>", " ", markup))
+
+def get_email_parts(msg):
+    """(plain_text, [raw_html, ...]) of the readable body parts, attachments excluded."""
+    plain, htmls = [], []
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        if part.is_multipart() or _is_attachment(part):
+            continue
+        ctype = part.get_content_type()
+        if ctype == "text/plain":
+            plain.append(_part_text(part))
+        elif ctype == "text/html":
+            htmls.append(_part_text(part))
+    return "\n".join(plain), htmls
+
 def get_email_body(msg):
-    parts = []
-    if msg.is_multipart():
-        for part in msg.walk():
-            ctype = part.get_content_type()
-            if "attachment" in str(part.get("Content-Disposition","")): continue
-            if ctype == "text/plain":
-                try: parts.append(part.get_content())
-                except:
-                    r = part.get_payload(decode=True)
-                    if r: parts.append(r.decode("utf-8", errors="replace"))
-            elif ctype == "text/html" and not parts:
-                try: html = part.get_content()
-                except:
-                    r = part.get_payload(decode=True)
-                    html = r.decode("utf-8", errors="replace") if r else ""
-                parts.append(re.sub(r"<[^>]+>"," ", html))
-    else:
-        try: content = msg.get_content()
-        except:
-            r = msg.get_payload(decode=True)
-            content = r.decode("utf-8", errors="replace") if r else "No body found"
-        if msg.get_content_type() == "text/html":
-            content = re.sub(r"<[^>]+>"," ", content)
-        parts.append(content)
-    body = "\n".join(parts).strip()
-    body = re.sub(r"[ \t]+"," ", body)
-    body = re.sub(r"\n{3,}","\n\n", body)
+    plain, htmls = get_email_parts(msg)
+    body = plain if plain.strip() else "\n".join(html_to_text(h) for h in htmls)
+    body = re.sub(r"[ \t]+", " ", body)
+    body = re.sub(r"\n\s*\n\s*\n+", "\n\n", body).strip()
     return body or "No body content found"
 
-def extract_urls(body):
-    raw = re.findall(r'https?://[^\s<>"\']+', body)
-    seen = []; out = []
-    for url in raw:
-        url = re.sub(r'[.,;:!?\)\]>]+$','', url)
-        if url not in seen: seen.append(url); out.append(url)
+URL_RE = re.compile(r'https?://[^\s<>"\'`]+', re.IGNORECASE)
+
+def extract_urls(body, htmls=()):
+    """URLs from the readable text and from the HTML (href/src attributes included), de-duplicated in order.
+    Phishing mails usually hide the real target in an href behind different link text."""
+    sources = [body] + [html.unescape(h) for h in htmls]
+    out = []
+    for text in sources:
+        for url in URL_RE.findall(text or ""):
+            url = re.sub(r'[.,;:!?\)\]>}]+$', '', url)
+            if url not in out:
+                out.append(url)
     return out
 
 def extract_attachments(msg):
     atts = []
     for part in msg.walk():
-        if "attachment" in str(part.get("Content-Disposition","")):
-            fn  = part.get_filename() or "unnamed"
-            raw = part.get_payload(decode=True)
-            sz  = len(raw) if raw else 0
-            md5 = hashlib.md5(raw).hexdigest() if raw else "N/A"
-            atts.append({"filename": fn, "content_type": part.get_content_type(), "size_bytes": sz, "md5": md5})
+        if part.is_multipart():
+            continue
+        fn = part.get_filename()
+        if not (_is_attachment(part) or fn):
+            continue
+        raw = part.get_payload(decode=True) or b""
+        atts.append({"filename": fn or "unnamed", "content_type": part.get_content_type(), "size_bytes": len(raw),
+                     "md5": hashlib.md5(raw).hexdigest() if raw else "N/A",
+                     "sha256": hashlib.sha256(raw).hexdigest() if raw else "N/A"})
     return atts
+
+RISKY_EXTENSIONS = {".exe", ".bat", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".scr", ".hta", ".cmd", ".com",
+                    ".dll", ".jar", ".msi", ".lnk", ".iso", ".img", ".vhd", ".one", ".html", ".htm", ".svg",
+                    ".docm", ".xlsm", ".pptm", ".xll", ".reg", ".cpl", ".chm"}
+
+def attachment_risk(filename):
+    """(is_risky, reason) for an attachment name: risky extension or a disguised double extension."""
+    name = (filename or "").lower().strip()
+    suffixes = Path(name).suffixes
+    ext = suffixes[-1] if suffixes else ""
+    if ext in RISKY_EXTENSIONS:
+        if len(suffixes) >= 2 and suffixes[-2] in (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".jpg", ".png", ".txt"):
+            return True, f"disguised double extension ({''.join(suffixes[-2:])})"
+        return True, f"high-risk file type ({ext})"
+    return False, ""
+
+IMPERSONATED_BRANDS = {"paypal": "paypal", "apple": "apple", "google": "google", "amazon": "amazon",
+                       "microsoft": "microsoft", "office 365": "microsoft", "outlook": "microsoft",
+                       "facebook": "facebook", "netflix": "netflix", "chase": "chase",
+                       "wells fargo": "wellsfargo", "wellsfargo": "wellsfargo", "docusign": "docusign",
+                       "dhl": "dhl", "fedex": "fedex", "bank of america": "bankofamerica"}
 
 def check_header_anomalies(headers):
     issues = []
-    from_raw    = headers.get("From","")
-    replyto_raw = headers.get("Reply-To","Not Present")
-    msg_id      = headers.get("Message-ID","Not Present")
-    fd = re.search(r"@([\w.\-]+)", from_raw)
-    rd = re.search(r"@([\w.\-]+)", replyto_raw)
-    if fd and rd and fd.group(1).lower() != rd.group(1).lower():
-        issues.append(f"Reply-To domain ({rd.group(1)}) ≠ From domain ({fd.group(1)})")
-    if msg_id == "Not Present":
+    from_raw = headers.get("From", "")
+    from_domain = _domain_of(from_raw)
+    reply_domain = _domain_of(headers.get("Reply-To", "")) if headers.get("Reply-To") != "Not Present" else None
+    if from_domain and reply_domain and from_domain != reply_domain:
+        issues.append(f"Reply-To domain ({reply_domain}) ≠ From domain ({from_domain})")
+    if headers.get("Message-ID", "Not Present") == "Not Present":
         issues.append("Missing Message-ID — common in spoofed/bulk emails")
-    m = re.match(r'"?([^"<]+)"?\s*<([^>]+)>', from_raw)
-    if m:
-        display = m.group(1).strip().lower()
-        address = m.group(2).strip().lower()
-        for brand in ["paypal","apple","google","amazon","microsoft","facebook","netflix","chase","wellsfargo"]:
-            if brand in display and brand not in address:
-                issues.append(f"Display name impersonates '{m.group(1).strip()}' but address is <{m.group(2).strip()}>")
+    display = parseaddr(from_raw)[0].strip().lower()
+    if display and from_domain:
+        for name, token in IMPERSONATED_BRANDS.items():
+            # Compare against the sender's DOMAIN: "paypal@evil.example" must not count as PayPal.
+            if re.search(r"\b" + re.escape(name) + r"\b", display) and token not in from_domain.replace("-", ""):
+                issues.append(f"Display name impersonates '{parseaddr(from_raw)[0].strip()}' but sender domain is {from_domain}")
+                break
     return issues
 
-def analyze_keywords(body):
+def analyze_keywords(body, subject=""):
+    text = f"{subject}\n{body}" if subject and subject != "Not Present" else body
     out = {}
     for cat, kws in SUSPICIOUS_KEYWORDS.items():
-        found = [k for k in kws if re.search(r"\b"+re.escape(k)+r"\b", body, re.IGNORECASE)]
+        found = [k for k in kws if re.search(r"\b" + re.escape(k) + r"\b", text, re.IGNORECASE)]
         if found: out[cat] = found
     return out
 
@@ -562,6 +667,8 @@ def analyze_keywords(body):
 def analyze_ip_abuseipdb(ip, api_key):
     if not api_key:
         return {"status": "skipped", "reason": "no API key"}
+    if requests is None:
+        return {"status": "skipped", "reason": "requests not installed"}
     try:
         r = requests.get("https://api.abuseipdb.com/api/v2/check",
             headers={"Key": api_key, "Accept": "application/json"},
@@ -572,15 +679,26 @@ def analyze_ip_abuseipdb(ip, api_key):
                     "country": d.get("countryCode"), "isp": d.get("isp"),
                     "total_reports": d.get("totalReports"), "last_reported": d.get("lastReportedAt"),
                     "is_tor": d.get("isTor")}
+        if r.status_code == 401:
+            return {"error": "HTTP 401 — invalid AbuseIPDB key (run --setup)"}
+        if r.status_code == 429:
+            return {"error": "HTTP 429 — AbuseIPDB daily quota exhausted"}
         return {"error": f"HTTP {r.status_code}"}
     except requests.Timeout: return {"error": "timeout"}
     except Exception as e:   return {"error": str(e)}
 
-def scan_url_virustotal(url, api_key):
-    url_id = base64.urlsafe_b64encode(url.encode()).rstrip(b"=").decode()
+def vt_url_id(url):
+    return base64.urlsafe_b64encode(url.encode()).rstrip(b"=").decode()
+
+def scan_url_virustotal(url, api_key, submit=False):
+    """Look the URL up on VirusTotal. Unknown URLs are only SUBMITTED with submit=True: a submission is
+    shared with the VirusTotal community and phishing links often carry the recipient's address or a token."""
+    url_id = vt_url_id(url)
     gui    = f"https://www.virustotal.com/gui/url/{url_id}"
     if not api_key:
         return {"url": url, "status": "skipped — no API key", "gui_link": gui}
+    if requests is None:
+        return {"url": url, "status": "skipped — requests not installed", "gui_link": gui}
     try:
         r = requests.get(f"https://www.virustotal.com/api/v3/urls/{url_id}",
             headers={"x-apikey": api_key}, timeout=15)
@@ -590,9 +708,17 @@ def scan_url_virustotal(url, api_key):
                     "suspicious": stats.get("suspicious",0), "harmless": stats.get("harmless",0),
                     "undetected": stats.get("undetected",0), "gui_link": gui}
         if r.status_code == 404:
-            requests.post("https://www.virustotal.com/api/v3/urls",
+            if not submit:
+                return {"url": url, "status": "not yet known to VirusTotal (use --vt-submit to submit it)", "gui_link": gui}
+            p = requests.post("https://www.virustotal.com/api/v3/urls",
                 headers={"x-apikey": api_key}, data={"url": url}, timeout=15)
-            return {"url": url, "status": "submitted — check back shortly", "gui_link": gui}
+            if p.status_code == 200:
+                return {"url": url, "status": "submitted — check back shortly", "gui_link": gui}
+            return {"url": url, "error": f"submission failed: HTTP {p.status_code}", "gui_link": gui}
+        if r.status_code == 429:
+            return {"url": url, "error": "HTTP 429 — VirusTotal rate limit", "rate_limited": True, "gui_link": gui}
+        if r.status_code == 401:
+            return {"url": url, "error": "HTTP 401 — invalid VirusTotal key (run --setup)", "gui_link": gui}
         return {"url": url, "error": f"HTTP {r.status_code}", "gui_link": gui}
     except requests.Timeout: return {"url": url, "error": "timeout", "gui_link": gui}
     except Exception as e:   return {"url": url, "error": str(e), "gui_link": gui}
@@ -600,11 +726,11 @@ def scan_url_virustotal(url, api_key):
 # ──────────────────────────────────────────────────────────────
 #  SCORING
 # ──────────────────────────────────────────────────────────────
-def calculate_risk(auth, anomalies, ip_data, url_results, keywords):
+def calculate_risk(auth, anomalies, ip_data, url_results, keywords, attachments=()):
     score = 0; breakdown = []
     for check in ["SPF","DKIM","DMARC"]:
         v = auth.get(check,"N/A").lower()
-        if v in ("fail","softfail","none"):
+        if v in ("fail","softfail","none","permerror"):
             score += 10; breakdown.append((10, f"{check} = {v}"))
     for a in anomalies:
         score += 15; breakdown.append((15, f"Header anomaly: {a}"))
@@ -616,6 +742,11 @@ def calculate_risk(auth, anomalies, ip_data, url_results, keywords):
     for res in url_results:
         if isinstance(res, dict) and (res.get("malicious") or 0) > 0:
             score += 20; breakdown.append((20, f"Malicious URL: {res.get('url','')}"))
+    risky_pts = 0
+    for att in attachments:
+        risky, why = attachment_risk(att.get("filename"))
+        if risky and risky_pts < 40:
+            risky_pts += 20; score += 20; breakdown.append((20, f"Attachment {att.get('filename')}: {why}"))
     weights = {"threats_and_intimidation":8,"urgent_action":6,"personal_info":5,"financial":4,"fake_brands":5,"tech_terms":3,"social_engagement":3,"rewards_and_incentives":2}
     for cat, hits in keywords.items():
         w = weights.get(cat, 2)
@@ -705,7 +836,9 @@ def print_report(headers, auth, anomalies, ip, domain, ip_data,
                       f"{col('Suspicious:', C.GRAY)} {col(str(sus), C.YELLOW if sus>0 else C.GREEN)}  "
                       f"{col('Harmless:', C.GRAY)} {col(str(res.get('harmless',0)), C.GREEN)}")
             elif skipped:
-                print(f"       {col('Scan skipped — no API key', C.GRAY)}")
+                print(f"       {col(str(res.get('status')).capitalize(), C.GRAY)}")
+            if "error" in res:
+                print(f"       {col('Lookup error: ' + str(res['error']), C.YELLOW)}")
             if res.get("gui_link"):
                 print(f"       {col('VT:', C.GRAY)} {col(res['gui_link'], C.BLUE)}")
             print()
@@ -717,16 +850,17 @@ def print_report(headers, auth, anomalies, ip, domain, ip_data,
         print(f"  {col('None', C.GRAY)}")
     else:
         for att in attachments:
-            ext = Path(att["filename"]).suffix.lower()
-            risky_ext = ext in (".exe",".bat",".ps1",".vbs",".js",".scr",".hta",".cmd",".dll",".jar")
-            fn_col = C.RED if risky_ext else C.WHITE
+            risky, why = attachment_risk(att["filename"])
+            fn_col = C.RED if risky else C.WHITE
             print(f"  {col('⊞', C.CYAN)}  {col(att['filename'], fn_col, C.BOLD)}")
             print(f"     {col('Type:', C.GRAY)} {att['content_type']}  "
                   f"{col('Size:', C.GRAY)} {att['size_bytes']} bytes  "
                   f"{col('MD5:', C.GRAY)} {col(att['md5'], C.CYAN)}")
-            if risky_ext:
-                print(f"     {col('⚠ High-risk file extension', C.RED, C.BOLD)}")
-            tip(f"Search MD5 on VT: https://www.virustotal.com/gui/file/{att['md5']}")
+            print(f"     {col('SHA-256:', C.GRAY)} {col(att.get('sha256', 'N/A'), C.CYAN)}")
+            if risky:
+                print(f"     {col('⚠ ' + why, C.RED, C.BOLD)}")
+            if att.get("sha256", "N/A") != "N/A":
+                tip(f"Look it up on VT: https://www.virustotal.com/gui/file/{att['sha256']}")
     print()
 
     # ── Keywords ──────────────────────────────────────
@@ -749,11 +883,12 @@ def print_report(headers, auth, anomalies, ip, domain, ip_data,
     # ── Risk Score ────────────────────────────────────
     score   = risk["score"]
     verdict = risk["verdict"]
-    bar_len = int((score / 100) * (W - 10))
+    bar_w   = max(W - 10, 10)
+    bar_len = int((score / 100) * bar_w)
     bar_col = C.RED if score >= 70 else (C.YELLOW if score >= 40 else (C.CYAN if score >= 15 else C.GREEN))
     print(divider("═", C.CYAN))
     print(f"  {col('RISK SCORE', C.WHITE, C.BOLD)}  {risk_color(score)}   {verdict_color(verdict)}")
-    print(f"  {col('▓' * bar_len, bar_col)}{col('░' * (W - 10 - bar_len), C.GRAY)}")
+    print(f"  {col('▓' * bar_len, bar_col)}{col('░' * (bar_w - bar_len), C.GRAY)}")
     print(divider("═", C.CYAN))
     print()
     print(f"  {col('Score Breakdown:', C.CYAN, C.BOLD)}")
@@ -778,7 +913,7 @@ def build_json_report(file_path, headers, auth, anomalies, ip, domain,
                       ip_data, urls, url_results, keywords, attachments, risk):
     return {
         "meta": {
-            "tool": "Email Phishing Analyzer v3.0 — DwsHunter",
+            "tool": f"Email Phishing Analyzer v{VERSION} — DwsHunter",
             "analyzed": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "file": os.path.basename(file_path),
         },
@@ -794,16 +929,29 @@ def build_json_report(file_path, headers, auth, anomalies, ip, domain,
                              "breakdown": [{"points": p, "reason": r} for p,r in risk["breakdown"]]},
     }
 
-def save_report(report, file_path, fmt):
+def render_text_report(*report_args, **report_kwargs):
+    """The terminal report as plain text (no ANSI colors), for -o txt."""
+    global USE_COLOR
+    saved = USE_COLOR
+    USE_COLOR = False
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            print_report(*report_args, **report_kwargs)
+    finally:
+        USE_COLOR = saved
+    return re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+
+def save_report(report, file_path, fmt, text=None):
     base = os.path.splitext(file_path)[0]
     ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = f"{base}_report_{ts}.{fmt}"
-    if fmt == "json":
-        with open(path,"w",encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
+        if fmt == "json":
             json.dump(report, f, indent=4, ensure_ascii=False)
-    else:
-        with open(path,"w",encoding="utf-8") as f:
-            f.write(json.dumps(report, indent=4, ensure_ascii=False))
+        else:
+            f.write(f"Email Phishing Analyzer v{VERSION} — {report['meta']['file']} — {report['meta']['analyzed']}\n\n")
+            f.write(text if text is not None else json.dumps(report, indent=4, ensure_ascii=False))
     return path
 
 # ──────────────────────────────────────────────────────────────
@@ -824,6 +972,9 @@ def interactive_mode(vt_key, abuse_key):
     show_body = input(col("  Print email body in report? (y/N): ", C.CYAN)).strip().lower() in ("y","yes")
 
     fmt_input = input(col("  Save report? (json / txt / both / no): ", C.CYAN)).strip().lower()
+    if fmt_input not in ("json", "txt", "both", "no", "n", ""):
+        warn(f"Unknown format '{fmt_input}' — not saving a report")
+        fmt_input = "no"
     save_fmt  = None if fmt_input in ("no","n","") else fmt_input
 
     return file_path, skip_vt, skip_ip, show_body, save_fmt
@@ -845,6 +996,9 @@ def test_api_keys(vt_key, abuse_key):
 
     abuse_ok = False
     vt_ok    = False
+    if requests is None:
+        err("The 'requests' package is not installed — run: pip install -r requirements.txt")
+        return abuse_ok, vt_ok
 
     # ── AbuseIPDB ─────────────────────────────────────────────
     print(f"  {col('AbuseIPDB', C.WHITE, C.BOLD)}")
@@ -949,7 +1103,7 @@ def test_api_keys(vt_key, abuse_key):
 def main():
     parser = argparse.ArgumentParser(
         prog="analyzer.py",
-        description="Email Phishing Analyzer v3.0 — DwsHunter",
+        description=f"Email Phishing Analyzer v{VERSION} — DwsHunter",
         formatter_class=argparse.RawTextHelpFormatter,
         add_help=False,
     )
@@ -965,7 +1119,10 @@ def main():
     parser.add_argument("--quiet",         action="store_true")
     parser.add_argument("-h","--help",     action="store_true")
     parser.add_argument("--test-api",      action="store_true", help="Test API keys and exit")
-    parser.add_argument("--health",         action="store_true", help="Re-run startup health check")
+    parser.add_argument("--health",        action="store_true", help="Re-run startup health check")
+    parser.add_argument("--vt-submit",     action="store_true", help="Submit URLs unknown to VirusTotal (shared publicly)")
+    parser.add_argument("--max-urls",      type=int, default=10, help="Max URLs to look up on VirusTotal (default 10)")
+    parser.add_argument("--version",       action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args()
 
     if not args.quiet:
@@ -984,9 +1141,10 @@ def main():
 
     # First-run health check (or forced with --health)
     if not args.quiet:
-        result = run_health_check(vt_key, abuse_key, force=getattr(args, "health", False))
-        if result and result is not True:
-            vt_key, abuse_key = result  # keys may have been configured during check
+        # The first-run check asks questions, so it only runs automatically on an interactive
+        # terminal; piped / scripted runs (e.g. -o json into a SIEM) are never blocked by a prompt.
+        if args.health or sys.stdin.isatty():
+            vt_key, abuse_key = run_health_check(vt_key, abuse_key, force=args.health)
 
     if getattr(args, "health", False):
         return
@@ -1008,6 +1166,9 @@ def main():
     else:
         file_path = args.email
         if not file_path:
+            if not sys.stdin.isatty():
+                err("No .eml file given. Usage: python3 analyzer.py <file.eml>  |  --help for all options")
+                sys.exit(2)
             tip("Usage: python3 analyzer.py <file.eml>  |  --help for all options")
             file_path = input(col("\n  Path to .eml file: ", C.CYAN)).strip().strip("'\"")
         skip_vt   = args.no_vt or args.offline
@@ -1026,16 +1187,16 @@ def main():
 
     step("Extracting headers & authentication…")
     headers   = extract_headers(msg)
-    auth      = parse_authentication_results(headers["Authentication-Results"])
-    ip, domain = extract_ip_from_headers(headers)
+    auth      = parse_authentication_results(headers["Authentication-Results"], headers["Received-SPF"])
+    ip, domain = extract_ip_from_headers(headers, _header(msg, "Received"))
     anomalies  = check_header_anomalies(headers)
 
     body = ""; urls = []; keywords = {}; attachments = []
     if not args.headers_only:
         step("Extracting body, URLs, and attachments…")
         body        = get_email_body(msg)
-        urls        = extract_urls(body)
-        keywords    = analyze_keywords(body)
+        urls        = extract_urls(body, get_email_parts(msg)[1])
+        keywords    = analyze_keywords(body, headers["Subject"])
         attachments = extract_attachments(msg)
 
     ip_data = None
@@ -1044,17 +1205,25 @@ def main():
         ip_data = analyze_ip_abuseipdb(ip, abuse_key)
 
     url_results = []
+    max_urls = max(args.max_urls, 0) if not args.interactive else 10
     if urls and not skip_vt:
-        step(f"Scanning {len(urls)} URL(s) on VirusTotal…")
-        for u in urls:
-            url_results.append(scan_url_virustotal(u, vt_key))
+        step(f"Looking up {min(len(urls), max_urls)} of {len(urls)} URL(s) on VirusTotal…")
+        stop_reason = None
+        for i, u in enumerate(urls):
+            if stop_reason or i >= max_urls:
+                url_results.append({"url": u, "status": f"skipped — {stop_reason or f'over --max-urls {max_urls}'}",
+                                    "gui_link": f"https://www.virustotal.com/gui/url/{vt_url_id(u)}"})
+                continue
+            res = scan_url_virustotal(u, vt_key, submit=args.vt_submit)
+            url_results.append(res)
+            if res.get("rate_limited"):
+                stop_reason = "VirusTotal rate limit reached"
     elif urls and skip_vt:
         for u in urls:
-            url_id = base64.urlsafe_b64encode(u.encode()).rstrip(b"=").decode()
-            url_results.append({"url": u, "status": "skipped", "gui_link": f"https://www.virustotal.com/gui/url/{url_id}"})
+            url_results.append({"url": u, "status": "skipped", "gui_link": f"https://www.virustotal.com/gui/url/{vt_url_id(u)}"})
 
     step("Calculating risk score…")
-    risk = calculate_risk(auth, anomalies, ip_data, url_results, keywords)
+    risk = calculate_risk(auth, anomalies, ip_data, url_results, keywords, attachments)
     print(divider())
     print()
 
@@ -1068,8 +1237,13 @@ def main():
         report = build_json_report(file_path, headers, auth, anomalies, ip, domain,
                                    ip_data, urls, url_results, keywords, attachments, risk)
         fmts = ["json","txt"] if save_fmt == "both" else [save_fmt]
+        text = None
+        if "txt" in fmts:
+            text = render_text_report(headers, auth, anomalies, ip, domain, ip_data,
+                                      urls, url_results, attachments, keywords, risk,
+                                      show_body=show_body, body=body)
         for fmt in fmts:
-            out = save_report(report, file_path, fmt)
+            out = save_report(report, file_path, fmt, text=text)
             ok(f"Report saved → {out}")
         print()
 
@@ -1081,7 +1255,7 @@ def main():
         elif score >= 40:
             tip("Treat this email with caution. Verify the sender through a separate channel.")
         if attachments:
-            tip("Upload attachment MD5 hashes to VirusTotal before opening any files.")
+            tip("Look up attachment hashes on VirusTotal before opening any files.")
         if not vt_key and urls:
             tip(f"URLs found but not scanned. Add a VT key with --setup to enable scanning.")
 

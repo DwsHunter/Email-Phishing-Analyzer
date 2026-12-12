@@ -1,0 +1,11 @@
+Received: from mail.example.org (mail.example.org [93.184.216.34]) by mx.example.net; Tue, 3 Mar 2026 08:00:00 +0000
+Authentication-Results: mx.example.net; spf=pass smtp.mailfrom=example.org; dkim=pass header.d=example.org; dmarc=pass
+From: Alice <alice@example.org>
+To: bob@example.net
+Subject: Lunch on Friday
+Date: Tue, 3 Mar 2026 08:00:00 +0000
+Message-ID: <abc@example.org>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Hi Bob, shall we have lunch on Friday? The menu is at https://example.org/menu.
