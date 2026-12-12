@@ -16,6 +16,24 @@ Feed it a `.eml` file and it produces a color-coded terminal report covering eve
 python3 analyzer.py suspicious.eml
 ```
 
+<p align="center">
+  <img src="docs/images/report.svg" alt="Terminal report for a phishing sample: failed SPF/DKIM/DMARC, Reply-To mismatch, brand impersonation, a disguised .pdf.exe attachment and a 100/100 risk score" width="820">
+  <br><sub>Real output for <code>tests/samples/phish_html.eml</code> with <code>--offline</code> (no API keys needed).</sub>
+</p>
+
+---
+
+## What's New in v3.1.0
+
+- **Finds more of the attack.** Links hidden in HTML (`<a href>`) are now extracted, HTML entities are decoded, and the `Received-SPF` header is used when `Authentication-Results` is missing.
+- **Attachments are scored.** Each risky attachment adds to the score; a disguised double extension like `invoice.pdf.exe` is flagged, and every attachment gets a SHA-256 with a ready VirusTotal link.
+- **Better sender checks.** The real sending IP is taken from the `Received` chain (private and reserved addresses are skipped), and brand impersonation is checked against the sender's domain, not just the display name.
+- **Safe for scripts and pipelines.** No prompts or health check when there is no terminal, clear exit codes, `NO_COLOR`, and `--version`.
+- **Private by default.** VirusTotal is lookup-only; URLs are only submitted (which makes them public) with `--vt-submit`. `--max-urls` caps the lookups, and a rate limit stops the scan cleanly.
+- **Safer setup.** The API-key config file is created readable only by you, and the tool no longer tries to `pip install` anything itself.
+- **`-o txt`** saves the same report you see in the terminal.
+- **Tested.** 15 offline tests with sample emails (`python -m pytest`).
+
 ---
 
 ## What It Checks
@@ -207,59 +225,60 @@ python3 analyzer.py --health
 
 ## Output Example
 
+Text version of the same run (`-o txt` saves the same report without colors):
+
 ```
-──────────────────────────── HEADERS ───────────────────────────────
+───────────────────────────────────────  AUTHENTICATION  ───────────────────────────────────────
+  SPF                         softfail
+  DKIM                        none
+  DMARC                       fail
+  Sender IP                   45.133.1.25
+  From Domain                 paypa1-alert.example
 
-  From                        PayPal Security Team <security@paypa1-alert.com>
-  To                          victim@gmail.com
-  Reply-To                    collect@harvester-ru.com
-  Subject                     URGENT: Your PayPal account has been suspended
-  X-Originating-IP            45.133.1.25
-  X-Mailer                    ThunderMailer-Pro v1.0
-
-────────────────────────── AUTHENTICATION ──────────────────────────
-
-  SPF          N/A
-  DKIM         N/A
-  DMARC        N/A
-  Sender IP    45.133.1.25
-
-─────────────────────────── HEADER ANOMALIES ───────────────────────
-
-  ⚑  Reply-To domain (harvester-ru.com) ≠ From domain (paypa1-alert.com)
+──────────────────────────────────────  HEADER ANOMALIES  ──────────────────────────────────────
+  ⚑  Reply-To domain (harvester.example) ≠ From domain (paypa1-alert.example)
   ⚑  Missing Message-ID — common in spoofed/bulk emails
-  ⚑  Display name impersonates 'PayPal Security Team' but address is <security@paypa1-alert.com>
+  ⚑  Display name impersonates 'PayPal Security Team' but sender domain is paypa1-alert.example
 
-──────────────────────────── ATTACHMENTS ───────────────────────────
+───────────────────────────────────────  IP REPUTATION  ───────────────────────────────────────
+  45.133.1.25  — lookup skipped (offline mode or no API key)
 
-  ⊞  PayPal_Invoice_OVERDUE.pdf
-     Type: application/pdf  Size: 626 bytes  MD5: e41d6a4b277c0a8fc2d9e14c9ca77988
-  ⊞  account_recovery_tool.exe
-     Type: application/octet-stream  Size: 140 bytes  MD5: 14439695d2fee8917c8054352ac8af79
-     ⚠ High-risk file extension
+────────────────────────────────────  URLS & SCAN RESULTS  ────────────────────────────────────
+  URL  https://login.paypa1-alert.example/verify?id=1&u=victim
+       Skipped
+       VT: https://www.virustotal.com/gui/url/aHR0cHM6Ly9sb2dpbi5wYXlwYTEtYWxlcnQuZXhhbXBsZS92ZXJpZnk_aWQ9MSZ1PXZpY3RpbQ
 
-────────────────────────── SUSPICIOUS KEYWORDS ─────────────────────
 
-  💰  Financial          account, bank, credit card, balance, funds
-  🔑  Personal Info      password, SSN, PIN, bank account number
-  🚨  Urgent Action      urgent, verify, failure to act, act immediately
-  ⚖️  Threats            unauthorized login, legal action
-  🎭  Fake Brands        paypal
+────────────────────────────────────────  ATTACHMENTS  ────────────────────────────────────────
+  ⊞  invoice.pdf.exe
+     Type: application/octet-stream  Size: 32 bytes  MD5: 18075b2c9f0f300bee209744a8bec353
+     SHA-256: 34b9348ecccb09747637e5bdaa744e48362a9e684b260766e49868f2e50cecab
+     ⚠ disguised double extension (.pdf.exe)
+  💡 TIP: Look it up on VT: https://www.virustotal.com/gui/file/34b9348ecccb09747637e5bdaa744e48362a9e684b260766e49868f2e50cecab
 
-════════════════════════════════════════════════════════════════════
+────────────────────────────────────  SUSPICIOUS KEYWORDS  ────────────────────────────────────
+  💰  Financial                    account
+  🔑  Personal Info                password
+  🚨  Urgent Action                urgent, verify
+  ⚖️  Threats And Intimidation     legal action
+
+════════════════════════════════════════════════════════════════════════════════════════════════
   RISK SCORE  100/100   HIGH RISK — likely phishing
-  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-════════════════════════════════════════════════════════════════════
+  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+════════════════════════════════════════════════════════════════════════════════════════════════
 
   Score Breakdown:
-  +15   Header anomaly: Reply-To domain mismatch
-  +15   Header anomaly: Missing Message-ID
-  +15   Header anomaly: Display name impersonation
-  +15   Keywords [financial]: account, bank, credit card…
-  +15   Keywords [urgent_action]: urgent, verify, failure to act…
-  ...
-
-  💡  HIGH RISK — do not click any links or open attachments.
+  +10   SPF = softfail
+  +10   DKIM = none
+  +10   DMARC = fail
+  +15   Header anomaly: Reply-To domain (harvester.example) ≠ From domain (paypa1-alert.example)
+  +15   Header anomaly: Missing Message-ID — common in spoofed/bulk emails
+  +15   Header anomaly: Display name impersonates 'PayPal Security Team' but sender domain is paypa1-alert.example
+  +20   Attachment invoice.pdf.exe: disguised double extension (.pdf.exe)
+  +4    Keywords [financial]: account
+  +5    Keywords [personal_info]: password
+  +12   Keywords [urgent_action]: urgent, verify
+  +8    Keywords [threats_and_intimidation]: legal action
 ```
 
 ---
@@ -287,6 +306,7 @@ Email-Phishing-Analyzer/
 ├── analyzer.py        # Full tool — single file, no extra modules
 ├── requirements.txt   # requests only (optional: offline analysis needs nothing)
 ├── tests/             # offline tests + sample .eml files (python -m pytest)
+├── docs/images/       # README screenshot
 ├── LICENSE
 └── README.md
 ```
